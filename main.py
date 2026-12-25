@@ -1,9 +1,39 @@
 # -*- coding: utf-8 -*-
-"""T9 Keyboard for Windows - предиктивный ввод как на кнопочных телефонах.
-Печатаете цифрами 1-9, программа угадывает слова. Набранный текст
-копируется в буфер обмена одной кнопкой."""
+"""T9 Keyboard for Windows — системный предиктивный ввод (в стиле Tolk).
+
+Ctrl+Alt+T — включить/выключить режим T9.
+В режиме T9 цифры 1-9 перехватываются на уровне системы и не попадают
+в приложение: вместо них в него печатается выбранное слово.
+Enter / Пробел — вставить слово, Tab — следующий вариант,
+Backspace — стереть цифру, Esc — выключить режим, Ctrl+Alt+Q — выход."""
+import ctypes
+import ctypes.wintypes as wt
+import queue
+import threading
 import tkinter as tk
 from tkinter import messagebox
+from types import SimpleNamespace
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+VK_BACK, VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE = 8, 9, 13, 27, 32
+KEYEVENTF_UNICODE = 0x0004
+KEYEVENTF_KEYUP = 0x0002
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, ctypes.c_int, wt.WPARAM,
+                              ctypes.POINTER(KBDLLHOOKSTRUCT))
 
 RU_GROUPS = {2: "абвг", 3: "дежз", 4: "ийкл", 5: "мноп", 6: "рсту", 7: "фхцч", 8: "шщыь", 9: "эюя"}
 EN_GROUPS = {2: "abc", 3: "def", 4: "ghi", 5: "jkl", 6: "mno", 7: "pqrs", 8: "tuv", 9: "wxyz"}
@@ -15,7 +45,9 @@ DICT_RU = """привет пока спасибо хорошо отлично д
 контрольная тест вопрос ответ задача пример решение число цифра буква слово предложение текст
 статья песня фильм сериал мультик персонаж уровень игрок победа поражение очки бонус магия меч
 щит дракон герой враг карта мир счастье радость смех память надежда мечта цель план работа
-отдых сон еда код программа скрипт питон виндовс гитхаб кликер словарь подсказка""".split()
+отдых сон еда код программа скрипт питон виндовс гитхаб кликер словарь подсказка
+сегодня завтра послезавтра неделя месяц год время свободно занят встреча звонок сообщение
+письмо почта интернет сайт страница ссылка фото видео музыка канал новость правда может""".split()
 
 DICT_EN = """hello world game play player score level power magic sword shield dragon hero enemy
 map time day night morning evening friend family mother father brother sister cat dog water bread
@@ -23,7 +55,8 @@ milk apple table chair window door light dark fire sport football hockey chess b
 lesson homework test question answer example solution number digit letter word sentence text song
 film movie cartoon character victory defeat bonus love happy sad joy memory hope dream goal plan
 work rest sleep food code computer phone screen keyboard mouse internet network server client
-program script python windows github clicker dictionary suggestion""".split()
+program script python windows github clicker dictionary suggestion today tomorrow week month
+year free busy meeting call message email website page link photo video music channel news""".split()
 
 
 def t9_match(digits, words, groups):
@@ -42,126 +75,179 @@ def t9_match(digits, words, groups):
     return out
 
 
+def type_word(word):
+    """Печатает слово посимвольно в то приложение, где сейчас фокус."""
+    for ch in word:
+        user32.keybd_event(0, ord(ch), KEYEVENTF_UNICODE, 0)
+        user32.keybd_event(0, ord(ch), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0)
+    user32.keybd_event(0, ord(" "), KEYEVENTF_UNICODE, 0)
+    user32.keybd_event(0, ord(" "), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0)
+
+
+def hook_thread(app):
+    state, events = app.state, app.events
+    state.thread_id = kernel32.GetCurrentThreadId()
+
+    def proc(nCode, wParam, lParam):
+        if nCode >= 0 and wParam == WM_KEYDOWN:
+            vk = lParam.contents.vkCode
+            if state.active:
+                if 0x31 <= vk <= 0x39:          # цифры 1-9 — набор T9
+                    events.put(("digit", chr(vk)))
+                    return 1
+                if vk in (VK_RETURN, VK_SPACE) and state.digits:
+                    events.put(("commit", None))
+                    return 1
+                if vk == VK_TAB and state.digits:
+                    events.put(("next", None))
+                    return 1
+                if vk == VK_BACK and state.digits:
+                    events.put(("back", None))
+                    return 1
+                if vk == VK_ESCAPE:
+                    state.active = False
+                    events.put(("toggle", False))
+                    return 1
+        return user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+    proc_ref = HOOKPROC(proc)
+    hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc_ref, kernel32.GetModuleHandleW(None), 0)
+    if not hook:
+        events.put(("error", "Не удалось установить клавиатурный хук. Закройте программу и запустите снова."))
+        return
+    if not user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT, ord("T")):
+        events.put(("error", "Горячая клавиша Ctrl+Alt+T занята другой программой."))
+    user32.RegisterHotKey(None, 2, MOD_CONTROL | MOD_ALT, ord("Q"))
+    msg = wt.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message == WM_HOTKEY:
+            if msg.wParam == 1:
+                state.active = not state.active
+                events.put(("toggle", state.active))
+            else:
+                events.put(("quit", None))
+                user32.PostQuitMessage(0)
+    user32.UnhookWindowsHookEx(hook)
+
 class T9App:
     def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("T9 Keyboard")
-        self.root.geometry("420x560")
-        self.root.configure(bg="#10142a")
+        self.events = queue.Queue()
+        self.state = SimpleNamespace(active=False, digits="", thread_id=0)
         self.lang = "RU"
         self.digits = ""
         self.matches = []
-        self.match_idx = 0
-        self.buffer = ""
+        self.idx = 0
+
+        self.root = tk.Tk()
+        self.root.title("T9 Keyboard")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-disabled", True)  # окно не забирает фокус ввода
         self._build_ui()
-        self._update()
+        self._position()
+        self.root.after(80, self._poll)
+
+        threading.Thread(target=hook_thread, args=(self,), daemon=True).start()
+        self.root.mainloop()
 
     def _build_ui(self):
         r = self.root
-        self.output = tk.Text(r, height=5, font=("Segoe UI", 13), bg="#1a1f45", fg="#ffffff",
-                              insertbackground="#ffd45e", relief="flat", padx=10, pady=8)
-        self.output.pack(fill="x", padx=12, pady=(12, 4))
-        self.display = tk.Label(r, text="·", font=("Consolas", 22, "bold"), bg="#10142a", fg="#ffd45e")
-        self.display.pack(pady=2)
-        self.suggest = tk.Label(r, text="", font=("Segoe UI", 13), bg="#10142a", fg="#7dffb0")
-        self.suggest.pack(pady=(0, 6))
+        self.frame = tk.Frame(r, bg="#1a1f45", bd=2, relief="solid")
+        self.frame.pack(fill="both", expand=True)
+        self.status = tk.Label(self.frame, text="T9: выключен — Ctrl+Alt+T, чтобы включить",
+                               font=("Segoe UI", 11, "bold"), bg="#1a1f45", fg="#8a90b8")
+        self.status.pack(pady=(6, 2))
+        self.display = tk.Label(self.frame, text="", font=("Consolas", 20, "bold"),
+                                bg="#1a1f45", fg="#ffd45e")
+        self.display.pack()
+        self.suggest = tk.Label(self.frame, text="", font=("Segoe UI", 12),
+                                bg="#1a1f45", fg="#7dffb0")
+        self.suggest.pack(pady=(2, 8))
 
-        frame = tk.Frame(r, bg="#10142a")
-        frame.pack(expand=True, fill="both", padx=12, pady=6)
-        self.buttons = {}
-        labels = {1: "1 ◔", 2: "2\nABC", 3: "3\nDEF", 4: "4\nGHI", 5: "5\nJKL",
-                  6: "6\nMNO", 7: "7\nPQRS", 8: "8\nTUV", 9: "9\nWXYZ",
-                  "*": "*", 0: "0 ␣", "#": "#"}
-        grid = [(1, 0), (2, 0), (3, 0), (4, 1), (5, 1), (6, 1), (7, 2), (8, 2), (9, 2),
-                ("*", 3), (0, 3), ("#", 3)]
-        for ch, col in grid:
-            b = tk.Button(frame, text=labels[ch], font=("Segoe UI", 12, "bold"), width=6, height=2,
-                          bg="#232a5c", fg="#ffffff", activebackground="#33409a", bd=0,
-                          command=lambda c=ch: self.on_key(c))
-            b.grid(row=col // 3, column=col % 3, padx=4, pady=4, sticky="nsew")
-            self.buttons[ch] = b
-        for i in range(3):
-            frame.columnconfigure(i, weight=1)
-            frame.rowconfigure(i, weight=1)
+    def _position(self):
+        w, h = 380, 130
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        self.root.geometry("{}x{}+{}+{}".format(w, h, (sw - w) // 2, sh - h - 90))
 
-        bar = tk.Frame(r, bg="#10142a")
-        bar.pack(fill="x", padx=12, pady=(2, 10))
-        for text, cmd in (("⌫", self.on_backspace), ("дальше ▸", self.on_next),
-                          ("вставить ⏎", self.on_accept), ("RU/EN", self.on_lang),
-                          ("копировать", self.on_copy), ("очистить", self.on_clear)):
-            tk.Button(bar, text=text, font=("Segoe UI", 10), bg="#2b1a4a", fg="#ffd45e",
-                      bd=0, padx=8, pady=6, command=cmd).pack(side="left", padx=3, expand=True, fill="x")
+    def _poll(self):
+        try:
+            while True:
+                kind, val = self.events.get_nowait()
+                if kind == "toggle":
+                    self._set_active(val)
+                elif kind == "digit":
+                    self._digit(val)
+                elif kind == "commit":
+                    self._commit()
+                elif kind == "next":
+                    self._next()
+                elif kind == "back":
+                    self._back()
+                elif kind == "error":
+                    messagebox.showerror("T9 Keyboard", val)
+                elif kind == "quit":
+                    self.root.destroy()
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(60, self._poll)
+
+    def _set_active(self, on):
+        if on:
+            self.status.config(text="T9: активен — [{}] Tab=вариант Enter=вставить Esc=выкл".format(self.lang),
+                               fg="#7dffb0")
+        else:
+            self.status.config(text="T9: выключен — Ctrl+Alt+T, чтобы включить", fg="#8a90b8")
+            self.digits, self.matches, self.idx = "", [], 0
+        self._update()
+
+    def _digit(self, d):
+        if not self.state.active or len(self.digits) >= 12:
+            return
+        self.digits += d
+        self.matches = t9_match(self.digits, self._words(), self._groups())
+        self.idx = 0
+        self._update()
+
+    def _commit(self):
+        if self.matches:
+            type_word(self.matches[self.idx])
+        self.digits = ""
+        self.matches, self.idx = [], 0
+        self._update()
+
+    def _next(self):
+        if self.matches:
+            self.idx = (self.idx + 1) % len(self.matches)
+            self._update()
+
+    def _back(self):
+        if self.digits:
+            self.digits = self.digits[:-1]
+            self.matches = t9_match(self.digits, self._words(), self._groups()) if self.digits else []
+            self.idx = 0
+            self._update()
 
     def _words(self):
         return DICT_RU if self.lang == "RU" else DICT_EN
+
     def _groups(self):
         return RU_GROUPS if self.lang == "RU" else EN_GROUPS
 
     def _update(self):
-        groups = self._groups()
+        self.state.digits = self.digits
         self.display.config(text=self.digits if self.digits else "·")
         if self.digits:
-            self.matches = t9_match(self.digits, self._words(), groups)
             if self.matches:
-                self.match_idx %= len(self.matches)
-                self.suggest.config(text=" -> ".join(self.matches) + "  ({} из {})".format(self.match_idx + 1, len(self.matches)))
+                self.idx %= len(self.matches)
+                self.suggest.config(text=" -> ".join(self.matches) + "  ({} из {})".format(self.idx + 1, len(self.matches)))
             else:
-                self.suggest.config(text="нет слов для «%s»" % self.digits)
+                self.suggest.config(text="нет слов для «{}»".format(self.digits))
         else:
-            self.matches, self.match_idx = [], 0
             self.suggest.config(text="")
-
-    def on_key(self, ch):
-        if ch in "0123456789" and ch != "0":
-            self.digits += ch
-        elif ch == "0":
-            self.on_accept()
-        elif ch == "*":
-            self.on_backspace()
-        elif ch == "#":
-            self.on_lang()
-        self._update()
-
-    def on_next(self):
-        if self.matches:
-            self.match_idx = (self.match_idx + 1) % len(self.matches)
-            self._update()
-
-    def on_accept(self):
-        if self.matches:
-            self.buffer += self.matches[self.match_idx] + " "
-            self.output.delete("1.0", "end")
-            self.output.insert("1.0", self.buffer)
-        self.digits = ""
-        self._update()
-
-    def on_backspace(self):
-        if self.digits:
-            self.digits = self.digits[:-1]
-        elif self.buffer:
-            self.buffer = self.buffer[:-2] if self.buffer.endswith(" ") else self.buffer[:-1]
-            self.output.delete("1.0", "end")
-            self.output.insert("1.0", self.buffer)
-        self._update()
-
-    def on_lang(self):
-        self.lang = "EN" if self.lang == "RU" else "RU"
-        self.digits = ""
-        self._update()
-
-    def on_copy(self):
-        self.root.clipboard_clear()
-        self.root.clipboard_append(self.buffer)
-        messagebox.showinfo("T9", "Текст скопирован - вставьте Ctrl+V в любое приложение")
-
-    def on_clear(self):
-        self.buffer, self.digits = "", ""
-        self.output.delete("1.0", "end")
-        self._update()
-
-    def run(self):
-        self.root.mainloop()
 
 
 if __name__ == "__main__":
-    T9App().run()
+    
+    T9App()
