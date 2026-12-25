@@ -1,0 +1,30 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+      - name: Build exe
+        run: pyinstaller --onefile --windowed --name T9-Keyboard main.py
+      - name: Install Inno Setup
+        run: choco install innosetup -y
+      - name: Build installer
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" t9.iss'
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: T9-Windows
+          path: |
+            installer/T9-Setup.exe
+            dist/T9-Keyboard.exe
