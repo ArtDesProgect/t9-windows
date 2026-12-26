@@ -1,0 +1,220 @@
+class T9App:
+    def __init__(self):
+        self.events = queue.Queue()
+        self.state = SimpleNamespace(active=False, digits="", thread_id=0)
+        self.lang = "RU"
+        self.digits = ""
+        self.matches = []
+        self.idx = 0
+        self._pulse_id = None
+
+        self.root = tk.Tk()
+        self.root.configure(bg=BG)
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        try:
+            self.root.attributes("-disabled", True)  # окно не забирает фокус ввода
+        except tk.TclError:
+            pass
+        self.root.attributes("-alpha", 0.0)
+        self.anim = Anim(self.root)
+        self._build_ui()
+        self._position()
+        self.root.update_idletasks()
+        self.root.after(80, self._poll)
+        self._slide_in()
+        threading.Thread(target=hook_thread, args=(self,), daemon=True).start()
+        self.root.mainloop()
+
+    def _build_ui(self):
+        r = self.root
+        self.panel = tk.Frame(r, bg=PANEL, highlightthickness=1, highlightbackground=EDGE)
+        self.panel.pack(fill="both", expand=True)
+
+        top = tk.Frame(self.panel, bg=PANEL)
+        top.pack(fill="x", padx=14, pady=(10, 2))
+        self.dot = tk.Label(top, text="●", font=("Segoe UI", 11), bg=PANEL, fg=OFF_DOT)
+        self.dot.pack(side="left")
+        self.status = tk.Label(top, text="T9 выключен · Ctrl+Alt+T — включить",
+                               font=("Segoe UI", 10, "bold"), bg=PANEL, fg=MUTED)
+        self.status.pack(side="left", padx=6)
+        self.lang_lbl = tk.Label(top, text="RU", font=("Segoe UI", 9, "bold"), bg=PANEL, fg=ACCENT)
+        self.lang_lbl.pack(side="right")
+
+        mid = tk.Frame(self.panel, bg=PANEL)
+        mid.pack(fill="x", padx=14, pady=2)
+        self.digit_holder = tk.Frame(mid, bg=PANEL)
+        self.digit_holder.pack(side="left")
+        self.chips = []
+        for _ in range(12):
+            c = tk.Label(self.digit_holder, text="", width=2, font=("Consolas", 14, "bold"),
+                         bg=PANEL, fg=ACCENT, padx=2)
+            c.pack(side="left", padx=2)
+            self.chips.append(c)
+        self.typing = tk.Label(mid, text="", font=("Segoe UI", 11, "bold"), bg=PANEL, fg=GREEN)
+        self.typing.pack(side="right")
+
+        self.suggest_frame = tk.Frame(self.panel, bg=PANEL)
+        self.suggest_frame.pack(fill="x", padx=14)
+        self.word_labels = []
+        for _ in range(3):
+            w = tk.Label(self.suggest_frame, text="", font=("Segoe UI", 12, "bold"),
+                         bg=PANEL, fg=MUTED, padx=8)
+            w.pack(side="left", padx=4)
+            self.word_labels.append(w)
+
+        self.hint = tk.Label(self.panel, text="", font=("Segoe UI", 9), bg=PANEL, fg="#4a519e")
+        self.hint.pack(fill="x", padx=14, pady=(2, 8))
+
+    def _position(self, dy=0):
+        w, h = 400, 148
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        self.root.geometry("{}x{}+{}+{}".format(w, h, (sw - w) // 2, sh - h - 80 + dy))
+
+    def _slide_in(self):
+        def step(t):
+            self.root.attributes("-alpha", 0.96 * t)
+            self._position(dy=int(26 * (1 - t)))
+        self.anim.start("slide", step, 18, 16)
+
+    def _steady_pulse(self):
+        if not self.state.active:
+            return
+        self.dot.config(fg=GREEN)
+
+        def flip():
+            if not self.state.active:
+                return
+            cur = self.dot.cget("fg")
+            self.dot.config(fg="#a5ffc8" if cur == GREEN else GREEN)
+            self._pulse_id = self.root.after(900, flip)
+
+        flip()
+
+    def _stop_pulse(self):
+        if self._pulse_id:
+            self.root.after_cancel(self._pulse_id)
+            self._pulse_id = None
+
+    def _poll(self):
+        try:
+            while True:
+                kind, val = self.events.get_nowait()
+                if kind == "toggle":
+                    self._set_active(val)
+                elif kind == "digit":
+                    self._digit(val)
+                elif kind == "commit":
+                    self._commit()
+                elif kind == "next":
+                    self._next()
+                elif kind == "back":
+                    self._back()
+                elif kind == "error":
+                    messagebox.showerror("T9 Keyboard", val)
+                elif kind == "quit":
+                    self.root.destroy()
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(60, self._poll)
+
+    def _set_active(self, on):
+        self._stop_pulse()
+        if on:
+            self.status.config(text="T9 активен · печатаю цифрами", fg=GREEN)
+            self.hint.config(text="Tab — вариант · Enter/Пробел — вставить · Esc — выкл", fg=MUTED)
+            self.panel.config(highlightbackground=GREEN)
+
+            def glow(t):
+                self.panel.config(highlightbackground=lerp_color(EDGE, GREEN, abs(t - 0.5) * 2))
+            self.anim.start("glow", glow, 24, 70)
+            self._steady_pulse()
+        else:
+            self.status.config(text="T9 выключен · Ctrl+Alt+T — включить", fg=MUTED)
+            self.hint.config(text="")
+            self.dot.config(fg=OFF_DOT)
+            self.panel.config(highlightbackground=EDGE)
+            self.digits, self.matches, self.idx = "", [], 0
+        self._update()
+
+    def _digit(self, d):
+        if not self.state.active or len(self.digits) >= 12:
+            return
+        self.digits += d
+        self.matches = t9_match(self.digits, self._words(), self._groups())
+        self.idx = 0
+        self._update(flash_last=True)
+
+    def _commit(self):
+        if self.matches:
+            word = self.matches[self.idx]
+            type_word(word)
+            self._show_typed(word)
+        self.digits, self.matches, self.idx = "", [], 0
+        self._update()
+
+    def _show_typed(self, word):
+        self.anim.cancel("typed")
+        self.typing.config(text="→ " + word, fg=GREEN)
+
+        def fade(t):
+            if t >= 1.0:
+                self.typing.config(text="")
+                return
+            self.typing.config(fg=lerp_color(GREEN, PANEL, t))
+        self.anim.start("typed", fade, 20, 25)
+
+    def _next(self):
+        if self.matches:
+            self.idx = (self.idx + 1) % len(self.matches)
+            self._update()
+
+    def _back(self):
+        if self.digits:
+            self.digits = self.digits[:-1]
+            self.matches = t9_match(self.digits, self._words(), self._groups()) if self.digits else []
+            self.idx = 0
+            self._update()
+
+    def _words(self):
+        return DICT_RU if self.lang == "RU" else DICT_EN
+
+    def _groups(self):
+        return RU_GROUPS if self.lang == "RU" else EN_GROUPS
+
+    def _update(self, flash_last=False):
+        self.state.digits = self.digits
+        self.lang_lbl.config(text=self.lang)
+        for i, chip in enumerate(self.chips):
+            if i < len(self.digits):
+                chip.config(text=self.digits[i],
+                            fg=ACCENT if i == len(self.digits) - 1 else WHITE)
+            else:
+                chip.config(text="", fg=ACCENT)
+        if flash_last and self.digits:
+            last = self.chips[len(self.digits) - 1]
+            last.config(bg=FLASH)
+            self.root.after(140, lambda: last.config(bg=PANEL))
+        if self.digits and self.matches:
+            self.idx %= len(self.matches)
+            n = len(self.matches)
+            around = [(self.idx + k) % n for k in (-1, 0, 1)]
+            for lbl, j in zip(self.word_labels, around):
+                word = self.matches[j]
+                current = j == self.idx
+                lbl.config(text="▸ " + word if current else word,
+                           fg=ACCENT if current else MUTED)
+        elif self.digits:
+            self.typing.config(text="нет совпадений", fg=RED)
+            for lbl in self.word_labels:
+                lbl.config(text="")
+        else:
+            self.typing.config(text="")
+            for lbl in self.word_labels:
+                lbl.config(text="")
+
+
+if __name__ == "__main__":
+    T9App()
